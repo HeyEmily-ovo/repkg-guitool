@@ -1,0 +1,3 @@
+[submodule "external/repkg-ng"]
+	path = external/repkg-ng
+	url = https://github.com/addallno/repkg-ng.git

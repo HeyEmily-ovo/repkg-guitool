@@ -1,0 +1,25 @@
+node_modules/
+dist/
+target/
+.vs/
+coverage/
+src-tauri/target/
+src-tauri/binaries/*.exe
+src-tauri/binaries/publish/
+src-tauri/gen/
+src-tauri/icons/*
+!src-tauri/icons/icon.ico
+bridge/**/bin/
+bridge/**/obj/
+artifacts/
+test-results/
+playwright-report/
+*.tsbuildinfo
+*.log
+*.tmp
+*.trace
+.DS_Store
+
+# 本地规划、调研与验收资料
+/repkg-gui-development-plan.md
+/repkg-ecosystem-research.md

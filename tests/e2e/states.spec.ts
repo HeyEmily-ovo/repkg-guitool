@@ -1,0 +1,28 @@
+import { expect, test } from "@playwright/test";
+
+test("空队列状态与主按钮", async ({ page }) => {
+  await page.goto("/?state=empty");
+  await expect(page).toHaveTitle("RePKG UI Tool");
+  await expect(page.getByText("尚未添加文件")).toBeVisible();
+  await expect(page.getByRole("button", { name: "请先添加文件" })).toBeDisabled();
+});
+
+test("文件就绪状态", async ({ page }) => {
+  await page.goto("/?state=ready");
+  await expect(page.getByText("forest.pkg")).toBeVisible();
+  await expect(page.getByText("等待中")).toHaveCount(3);
+  await expect(page.getByRole("button", { name: "开始提取" })).toBeEnabled();
+});
+
+test("处理状态锁定所有设置", async ({ page }) => {
+  await page.goto("/?state=processing");
+  await expect(page.getByText("处理中 65%")).toBeVisible();
+  await expect(page.getByLabel("转换 TEX 为图片")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "正在提取…" })).toBeDisabled();
+});
+
+test("完成状态可打开输出目录", async ({ page }) => {
+  await page.goto("/?state=complete");
+  await expect(page.getByText("完成")).toHaveCount(3);
+  await expect(page.getByRole("button", { name: "打开输出目录" })).toBeEnabled();
+});
