@@ -1,6 +1,6 @@
 # RePKG GUI
 
-面向 Windows 10/11 x64 的简约 RePKG 提取工具。支持批量导入 `.pkg`、`.mpkg` 和 `.tex`，按顺序提取文件、转换 TEX 纹理，并显示基于实际步骤的逐项进度。
+面向 Windows 10/11 x64 的简约 RePKG 提取工具。支持批量导入 `.pkg`、`.mpkg` 和 `.tex`，按顺序提取文件、转换 TEX 纹理，并显示基于实际步骤的逐项进度，可用于提取WallpaperEngine中的部分场景壁纸。
 
 ## 使用
 
