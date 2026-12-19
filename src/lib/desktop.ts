@@ -25,6 +25,10 @@ export async function runBatch(
   await invoke("run_batch", { request, onEvent: channel });
 }
 
+export async function cancelBatch(): Promise<void> {
+  await invoke("cancel_batch");
+}
+
 export async function openOutputDirectory(outputPath: string): Promise<void> {
   await invoke("open_output_directory", { outputPath });
 }

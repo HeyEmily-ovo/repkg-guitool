@@ -95,18 +95,69 @@ public sealed class BridgeProcessorTests
         using var fixture = new TempFixture();
         var input = fixture.CreatePackage("project.pkg", "PKGV0005",
         [
-            ("scene.json", "{}"u8.ToArray()),
-            ("project.json", "{\"inside\":true}"u8.ToArray()),
-            ("preview.jpg", new byte[] { 4, 5, 6 })
+            ("scene.json", "{}"u8.ToArray())
         ]);
-        fixture.WriteFile("project.json", "{\"preview\":\"preview.jpg\"}"u8.ToArray());
-        fixture.WriteFile("preview.jpg", [1, 2, 3]);
+        var outerProject = "{\"preview\":\"preview.jpg\"}"u8.ToArray();
+        var outerPreview = new byte[] { 1, 2, 3 };
+        fixture.WriteFile("project.json", outerProject);
+        fixture.WriteFile("preview.jpg", outerPreview);
         var output = fixture.PathOf("project-output");
 
         new BridgeProcessor(new CollectingSink()).Extract(new ExtractionOptions(input, output, false, true));
 
+        Assert.Equal(outerProject, File.ReadAllBytes(System.IO.Path.Combine(output, "project.json")));
+        Assert.Equal(outerPreview, File.ReadAllBytes(System.IO.Path.Combine(output, "preview.jpg")));
+    }
+
+    [Theory]
+    [InlineData("{\"preview\":123}")]
+    [InlineData("{\"preview\":\"../outside.jpg\"}")]
+    public void 预览图字段异常时仍保留已提取文件并完成(string projectJson)
+    {
+        using var fixture = new TempFixture();
+        var input = fixture.CreatePackage("bad-preview.pkg", "PKGV0005", [("scene.json", "{}"u8.ToArray())]);
+        fixture.WriteFile("project.json", System.Text.Encoding.UTF8.GetBytes(projectJson));
+        var output = fixture.PathOf("bad-preview-out");
+        var sink = new CollectingSink();
+
+        new BridgeProcessor(sink).Extract(new ExtractionOptions(input, output, false, true));
+
+        Assert.Equal("completed", sink.Events.Last().Type);
         Assert.True(File.Exists(System.IO.Path.Combine(output, "project.json")));
-        Assert.True(File.Exists(System.IO.Path.Combine(output, "preview.jpg")));
+    }
+
+    [Fact]
+    public void 包内存在同名碰撞或单个损坏纹理时仍能完成其余提取()
+    {
+        using var fixture = new TempFixture();
+        var texBytes = CreateTextureBytes();
+        var input = fixture.CreatePackage("mixed.pkg", "PKGV0005",
+        [
+            ("materials/bg.png", new byte[] { 9, 8, 7 }),
+            ("materials/bg.tex", texBytes),
+            ("materials/broken.tex", "not-a-tex"u8.ToArray()),
+            ("scene.json", "{}"u8.ToArray())
+        ]);
+        var output = fixture.PathOf("mixed-out");
+        var sink = new CollectingSink();
+
+        new BridgeProcessor(sink).Extract(new ExtractionOptions(input, output, true, false));
+
+        Assert.Equal("completed", sink.Events.Last().Type);
+        Assert.Equal(new byte[] { 9, 8, 7 }, File.ReadAllBytes(System.IO.Path.Combine(output, "materials", "bg.png")));
+        Assert.True(File.Exists(System.IO.Path.Combine(output, "scene.json")));
+    }
+
+    [Fact]
+    public void 盘符根目录路径校验防止越界且不产生相对路径()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(@"D:\scene.json", BridgeProcessor.ResolveSafeEntryPath(@"D:\", "scene.json"));
+        var exception = Assert.Throws<BridgeException>(() =>
+            BridgeProcessor.ResolveSafeEntryPath(@"D:\", "../outside.txt"));
+        Assert.Equal("PATH_TRAVERSAL", exception.Code);
     }
 
     [Fact]

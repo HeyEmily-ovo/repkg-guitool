@@ -4,6 +4,6 @@ RePKG GUI 使用以下第三方开源软件：
 - Tauri 2，Apache-2.0 / MIT License
 - React，MIT License
 - Vite，MIT License
-- SixLabors.ImageSharp 2.1.11，Six Labors Split License
+- SixLabors.ImageSharp 2.1.13，Six Labors Split License
 
 完整依赖清单及许可证以各依赖包随附文件为准。repkg-ng 的许可证原文位于 external/repkg-ng/LICENSE。

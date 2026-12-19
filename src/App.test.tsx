@@ -9,7 +9,8 @@ const desktop = vi.hoisted(() => ({
   selectOutputDirectory: vi.fn<() => Promise<string | null>>(),
   getDefaultOutputDirectory: vi.fn<() => Promise<string>>(),
   runBatch: vi.fn<(request: unknown, onEvent: (event: BatchEvent) => void) => Promise<void>>(),
-  openOutputDirectory: vi.fn<() => Promise<void>>(),
+  cancelBatch: vi.fn<() => Promise<void>>(),
+  openOutputDirectory: vi.fn<(outputPath: string) => Promise<void>>(),
   listenForFileDrops: vi.fn<() => Promise<() => void>>(),
 }));
 
@@ -22,6 +23,7 @@ beforeEach(() => {
   desktop.selectOutputDirectory.mockResolvedValue(null);
   desktop.getDefaultOutputDirectory.mockResolvedValue("Downloads/RePKG");
   desktop.runBatch.mockResolvedValue();
+  desktop.cancelBatch.mockResolvedValue();
   desktop.openOutputDirectory.mockResolvedValue();
   desktop.listenForFileDrops.mockResolvedValue(() => undefined);
 });
@@ -97,5 +99,90 @@ describe("RePKG 主流程", () => {
     expect(retryButton).toBeEnabled();
     await userEvent.click(retryButton);
     expect(desktop.runBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("打开输出目录失败时显示提示且不产生未捕获异常", async () => {
+    const inputPath = "C:\\wallpapers\\forest.pkg";
+    desktop.selectInputFiles.mockResolvedValue([inputPath]);
+    desktop.runBatch.mockImplementation(async (_request, onEvent) => {
+      onEvent({ event: "task-completed", data: { inputPath, outputPath: "D:\\out\\forest" } });
+      onEvent({ event: "batch-completed", data: {} });
+    });
+    desktop.openOutputDirectory.mockRejectedValueOnce("输出目录不存在");
+
+    render(<App />);
+    await userEvent.click(screen.getByRole("button", { name: "选择 PKG、MPKG 或 TEX 文件" }));
+    await userEvent.click(await screen.findByRole("button", { name: "开始提取" }));
+    await userEvent.click(await screen.findByRole("button", { name: "打开输出目录" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("输出目录不存在");
+  });
+
+  it("组件卸载早于拖放监听解析时会自动清理监听器", async () => {
+    let resolveUnlisten!: (fn: () => void) => void;
+    const cleanup = vi.fn();
+    desktop.listenForFileDrops.mockReturnValue(
+      new Promise<() => void>((resolve) => {
+        resolveUnlisten = resolve;
+      }),
+    );
+
+    const { unmount } = render(<App />);
+    unmount();
+    resolveUnlisten(cleanup);
+
+    await waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1));
+  });
+
+  it("支持移除单项、清空队列、完成后打开单项目录及重新提取", async () => {
+    const first = "C:\\wallpapers\\forest.pkg";
+    const second = "C:\\wallpapers\\space.mpkg";
+    desktop.selectInputFiles.mockResolvedValue([first, second]);
+    desktop.runBatch.mockImplementation(async (_request, onEvent) => {
+      onEvent({ event: "task-completed", data: { inputPath: first, outputPath: "D:\\out\\forest" } });
+      onEvent({ event: "batch-completed", data: {} });
+    });
+
+    render(<App />);
+    await userEvent.click(screen.getByRole("button", { name: "选择 PKG、MPKG 或 TEX 文件" }));
+    await userEvent.click(await screen.findByRole("button", { name: "移除 space.mpkg" }));
+    expect(screen.queryByText("space.mpkg")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "开始提取" }));
+    await userEvent.click(await screen.findByRole("button", { name: "打开目录" }));
+    expect(desktop.openOutputDirectory).toHaveBeenCalledWith("D:\\out\\forest");
+
+    await userEvent.click(screen.getByRole("button", { name: "重新提取" }));
+    expect(screen.getByRole("button", { name: "开始提取" })).toBeEnabled();
+
+    await userEvent.click(screen.getByRole("button", { name: "清空队列" }));
+    expect(screen.getByText("尚未添加文件")).toBeVisible();
+  });
+
+  it("提取过程中可取消批次并恢复等待状态", async () => {
+    const inputPath = "C:\\wallpapers\\forest.pkg";
+    let emitCancelled = () => undefined;
+    desktop.selectInputFiles.mockResolvedValue([inputPath]);
+    desktop.runBatch.mockImplementation((_request, onEvent) => new Promise<void>((resolve) => {
+      onEvent({ event: "task-started", data: { inputPath, totalSteps: 2 } });
+      onEvent({ event: "task-progress", data: { inputPath, percent: 40 } });
+      emitCancelled = () => {
+        onEvent({ event: "batch-cancelled", data: {} });
+        resolve();
+      };
+    }));
+    desktop.cancelBatch.mockImplementation(async () => {
+      emitCancelled();
+    });
+
+    render(<App />);
+    await userEvent.click(screen.getByRole("button", { name: "选择 PKG、MPKG 或 TEX 文件" }));
+    await userEvent.click(await screen.findByRole("button", { name: "开始提取" }));
+    await userEvent.click(await screen.findByRole("button", { name: "取消提取" }));
+
+    expect(desktop.cancelBatch).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("status")).toHaveTextContent("已取消提取");
+    expect(screen.getByText("等待中")).toBeVisible();
+    expect(screen.getByRole("button", { name: "开始提取" })).toBeEnabled();
   });
 });

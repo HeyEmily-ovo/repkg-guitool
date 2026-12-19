@@ -11,7 +11,7 @@ namespace RePKG.Bridge;
 public sealed class BridgeProcessor(IBridgeEventSink events)
 {
     private static readonly StringComparison PathComparison = StringComparison.OrdinalIgnoreCase;
-    private readonly PackageReader _packageReader = new();
+    private readonly PackageReader _packageReader = new() { ReadEntryBytes = false };
     private readonly TexReader _texReader = TexReader.Default;
     private readonly TexToImageConverter _texConverter = new();
     private readonly TexJsonInfoGenerator _texInfoGenerator = new();
@@ -51,11 +51,18 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
 
     private void ExtractPackage(ExtractionOptions options)
     {
+        var extension = Path.GetExtension(options.InputPath);
+        using var stream = File.Open(options.InputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: false);
+
+        var magic = ReadPackageMagic(reader);
+        if (!IsValidPackageMagic(extension, magic))
+            throw new BridgeException("INVALID_PACKAGE", "文件魔术字与扩展名不匹配");
+
         Package package;
         try
         {
-            using var stream = File.Open(options.InputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: false);
+            stream.Seek(0, SeekOrigin.Begin);
             package = _packageReader.ReadFrom(reader);
         }
         catch (Exception exception) when (exception is not BridgeException)
@@ -63,9 +70,7 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
             throw new BridgeException("INVALID_PACKAGE", "无法解析文件", exception);
         }
 
-        var extension = Path.GetExtension(options.InputPath);
-        if (!IsValidPackageMagic(extension, package.Magic))
-            throw new BridgeException("INVALID_PACKAGE", "文件魔术字与扩展名不匹配");
+        ValidatePackageEntries(package, stream.Length);
 
         var outputRoot = Path.GetFullPath(options.OutputPath);
         var destinations = package.Entries
@@ -83,14 +88,25 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
         for (var index = 0; index < package.Entries.Count; index++)
         {
             var entry = package.Entries[index];
-            WriteNewFile(destinations[index], entry.Bytes);
+            stream.Seek((long)package.HeaderSize + entry.Offset, SeekOrigin.Begin);
+            var entryBytes = ReadExactBytes(reader, entry.Length);
+
+            WriteFileIfMissing(destinations[index], entryBytes);
             progress.Advance();
 
             if (options.ConvertTex && entry.Type == EntryType.Tex)
             {
-                ConvertTextureBytes(entry.Bytes, Path.Combine(
-                    Path.GetDirectoryName(destinations[index])!,
-                    Path.GetFileNameWithoutExtension(destinations[index])));
+                try
+                {
+                    ConvertTextureBytes(entryBytes, Path.Combine(
+                        Path.GetDirectoryName(destinations[index])!,
+                        Path.GetFileNameWithoutExtension(destinations[index])));
+                }
+                catch (BridgeException exception)
+                {
+                    Console.Error.WriteLine($"跳过无法转换的纹理 {entry.FullPath}: {exception}");
+                }
+
                 progress.Advance();
             }
         }
@@ -115,7 +131,7 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
         progress.Started();
 
         var copiedTexturePath = Path.Combine(outputRoot, Path.GetFileName(options.InputPath));
-        WriteNewFile(copiedTexturePath, textureBytes);
+        WriteFileIfMissing(copiedTexturePath, textureBytes);
         progress.Advance();
 
         if (options.ConvertTex)
@@ -130,27 +146,23 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
     private void ConvertTextureBytes(byte[] textureBytes, string outputBasePath)
     {
         ITex texture;
+        ImageResult result;
+        string infoJson;
         try
         {
             using var memoryStream = new MemoryStream(textureBytes, writable: false);
             using var reader = new BinaryReader(memoryStream, Encoding.UTF8, leaveOpen: false);
             texture = _texReader.ReadFrom(reader);
-        }
-        catch (Exception exception)
-        {
-            throw new BridgeException("EXTRACTION_FAILED", "无法转换 TEX 文件", exception);
-        }
-
-        try
-        {
-            var result = _texConverter.ConvertToImage(texture);
-            WriteNewFile($"{outputBasePath}.{result.Format.GetFileExtension()}", result.Bytes);
-            WriteNewTextFile($"{outputBasePath}.tex-json", _texInfoGenerator.GenerateInfo(texture));
+            result = _texConverter.ConvertToImage(texture);
+            infoJson = _texInfoGenerator.GenerateInfo(texture);
         }
         catch (Exception exception) when (exception is not BridgeException)
         {
             throw new BridgeException("EXTRACTION_FAILED", "无法转换 TEX 文件", exception);
         }
+
+        WriteFileIfMissing($"{outputBasePath}.{result.Format.GetFileExtension()}", result.Bytes);
+        WriteTextFileIfMissing($"{outputBasePath}.tex-json", infoJson);
     }
 
     private static void CopyProjectFiles(string inputPath, string outputRoot)
@@ -168,7 +180,8 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllText(projectPath));
-            if (!document.RootElement.TryGetProperty("preview", out var previewElement))
+            if (!document.RootElement.TryGetProperty("preview", out var previewElement)
+                || previewElement.ValueKind != JsonValueKind.String)
                 return;
 
             var preview = previewElement.GetString();
@@ -179,28 +192,91 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
             if (File.Exists(previewPath))
                 WriteFileIfMissing(Path.Combine(outputRoot, Path.GetFileName(previewPath)), File.ReadAllBytes(previewPath));
         }
-        catch (JsonException)
+        catch (Exception exception) when (exception is JsonException or BridgeException)
         {
-            // project.json 本身仍然有效可复制；无法读取预览图时按计划直接跳过。
+            // project.json 本身仍然有效可复制；预览图字段无效或路径异常时按计划直接跳过。
         }
     }
 
-    internal static string ResolveSafeEntryPath(string outputRoot, string entryPath)
+    public static string ResolveSafeEntryPath(string outputRoot, string entryPath)
     {
         if (string.IsNullOrWhiteSpace(entryPath) || Path.IsPathRooted(entryPath))
             throw new BridgeException("PATH_TRAVERSAL", "包内路径无效");
 
         var normalizedEntry = entryPath.Replace('/', Path.DirectorySeparatorChar)
             .Replace('\\', Path.DirectorySeparatorChar);
-        var normalizedRoot = Path.GetFullPath(outputRoot)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var candidate = Path.GetFullPath(Path.Combine(normalizedRoot, normalizedEntry));
-        var rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+        var depth = 0;
+        foreach (var segment in normalizedEntry.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment == ".")
+                continue;
+            if (segment == "..")
+            {
+                depth--;
+                if (depth < 0)
+                    throw new BridgeException("PATH_TRAVERSAL", "包内路径越过输出目录");
+            }
+            else
+            {
+                depth++;
+            }
+        }
+
+        var fullRoot = Path.GetFullPath(outputRoot);
+        var rootPrefix = Path.EndsInDirectorySeparator(fullRoot)
+            ? fullRoot
+            : fullRoot + Path.DirectorySeparatorChar;
+        var candidate = Path.GetFullPath(Path.Combine(rootPrefix, normalizedEntry));
 
         if (!candidate.StartsWith(rootPrefix, PathComparison))
             throw new BridgeException("PATH_TRAVERSAL", "包内路径越过输出目录");
 
         return candidate;
+    }
+
+    private static string ReadPackageMagic(BinaryReader reader)
+    {
+        try
+        {
+            if (reader.BaseStream.Length < sizeof(int))
+                throw new BridgeException("INVALID_PACKAGE", "无法解析文件");
+
+            var size = reader.ReadInt32();
+            if (size <= 0 || size > 32)
+                throw new BridgeException("INVALID_PACKAGE", "无法解析文件");
+
+            var bytes = reader.ReadBytes(size);
+            if (bytes.Length < size)
+                throw new BridgeException("INVALID_PACKAGE", "无法解析文件");
+
+            return Encoding.UTF8.GetString(bytes);
+        }
+        catch (Exception exception) when (exception is not BridgeException)
+        {
+            throw new BridgeException("INVALID_PACKAGE", "无法解析文件", exception);
+        }
+    }
+
+    private static void ValidatePackageEntries(Package package, long streamLength)
+    {
+        foreach (var entry in package.Entries)
+        {
+            if (entry.Offset < 0 || entry.Length < 0)
+                throw new BridgeException("INVALID_PACKAGE", "无法解析文件");
+
+            var endOffset = (long)package.HeaderSize + entry.Offset + entry.Length;
+            if (endOffset > streamLength)
+                throw new BridgeException("INVALID_PACKAGE", "无法解析文件");
+        }
+    }
+
+    private static byte[] ReadExactBytes(BinaryReader reader, int length)
+    {
+        var bytes = reader.ReadBytes(length);
+        if (bytes.Length < length)
+            throw new BridgeException("INVALID_PACKAGE", "无法解析文件");
+
+        return bytes;
     }
 
     private static bool IsValidPackageMagic(string extension, string magic)
@@ -252,5 +328,11 @@ public sealed class BridgeProcessor(IBridgeEventSink events)
     {
         if (!File.Exists(path))
             WriteNewFile(path, bytes);
+    }
+
+    private static void WriteTextFileIfMissing(string path, string content)
+    {
+        if (!File.Exists(path))
+            WriteNewTextFile(path, content);
     }
 }

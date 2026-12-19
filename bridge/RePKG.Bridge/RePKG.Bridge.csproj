@@ -11,6 +11,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\external\repkg-ng\RePKG.Application\RePKG.Application.csproj" />
     <ProjectReference Include="..\..\external\repkg-ng\RePKG.Core\RePKG.Core.csproj" />
-    <PackageReference Include="SixLabors.ImageSharp" Version="2.1.11" />
+    <PackageReference Include="SixLabors.ImageSharp" Version="2.1.13" />
   </ItemGroup>
 </Project>

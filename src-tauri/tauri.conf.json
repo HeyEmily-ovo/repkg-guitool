@@ -14,19 +14,17 @@
       {
         "label": "main",
         "title": "RePKG UI Tool",
-        "width": 1200,
-        "height": 760,
-        "minWidth": 1200,
-        "minHeight": 760,
-        "maxWidth": 1200,
-        "maxHeight": 760,
-        "resizable": false,
+        "width": 1080,
+        "height": 680,
+        "minWidth": 820,
+        "minHeight": 560,
+        "resizable": true,
         "center": true,
         "dragDropEnabled": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {

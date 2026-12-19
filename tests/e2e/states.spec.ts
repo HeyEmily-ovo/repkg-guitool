@@ -25,4 +25,20 @@ test("完成状态可打开输出目录", async ({ page }) => {
   await page.goto("/?state=complete");
   await expect(page.getByText("完成")).toHaveCount(3);
   await expect(page.getByRole("button", { name: "打开输出目录" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "打开目录" })).toHaveCount(3);
+  await expect(page.getByRole("button", { name: "重新提取" })).toBeVisible();
+});
+
+test("窄窗口尺寸下布局自适应且无水平溢出", async ({ page }) => {
+  await page.setViewportSize({ width: 820, height: 560 });
+  await page.goto("/?state=ready");
+  const overflow = await page.evaluate(() => ({
+    bodyOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    listOverflowX: (() => {
+      const list = document.querySelector(".task-list");
+      return list ? list.scrollWidth - list.clientWidth : 0;
+    })(),
+  }));
+  expect(overflow.bodyOverflowX).toBeLessThanOrEqual(0);
+  expect(overflow.listOverflowX).toBeLessThanOrEqual(0);
 });

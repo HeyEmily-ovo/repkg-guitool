@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $dotnetFromRoot = if ($env:DOTNET_ROOT) { Join-Path $env:DOTNET_ROOT 'dotnet.exe' } else { $null }
 $dotnetCommand = Get-Command dotnet -ErrorAction SilentlyContinue
@@ -9,12 +9,15 @@ $dotnet = if ($dotnetFromRoot -and (Test-Path -LiteralPath $dotnetFromRoot)) {
 } else {
   throw '未找到 .NET SDK，请安装 .NET 8 SDK 并配置 DOTNET_ROOT 或 PATH'
 }
+$packageMeta = Get-Content -LiteralPath (Join-Path $projectRoot 'package.json') -Raw | ConvertFrom-Json
+$appVersion = $packageMeta.version
+if ([string]::IsNullOrWhiteSpace($appVersion)) { throw '无法从 package.json 读取版本号' }
 $targetTriple = 'x86_64-pc-windows-msvc'
 $sidecarDirectory = Join-Path $projectRoot 'src-tauri\binaries'
 $publishDirectory = Join-Path $sidecarDirectory 'publish'
 $sidecarPath = Join-Path $sidecarDirectory "repkg-bridge-$targetTriple.exe"
 $artifactRoot = Join-Path $projectRoot 'artifacts'
-$portableDirectory = Join-Path $artifactRoot 'RePKG-GUI-v0.1.1-win-x64-portable'
+$portableDirectory = Join-Path $artifactRoot "RePKG-GUI-v$appVersion-win-x64-portable"
 $zipPath = "$portableDirectory.zip"
 $portableSidecarName = 'repkg-bridge.exe'
 

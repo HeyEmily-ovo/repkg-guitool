@@ -21,14 +21,28 @@ use tauri_plugin_shell::{
 #[derive(Default)]
 struct AppState {
     running: AtomicBool,
+    cancelled: AtomicBool,
     active_child: Mutex<Option<CommandChild>>,
 }
 
 impl AppState {
     fn terminate_child(&self) {
-        if let Some(child) = self.active_child.lock().expect("子进程锁已损坏").take() {
+        let mut guard = self
+            .active_child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(child) = guard.take() {
             let _ = child.kill();
         }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.terminate_child();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 }
 
@@ -107,27 +121,50 @@ async fn run_batch(
     {
         return Err("已有提取批次正在运行".into());
     }
+    state.cancelled.store(false, Ordering::Release);
     let _running_guard = RunningGuard(&state.running);
 
-    let inputs = normalize_inputs(request.inputs.into_iter().map(PathBuf::from).collect())?;
     let output_root = PathBuf::from(request.output_root);
     if !output_root.is_absolute() {
         return Err("输出目录必须是绝对路径".into());
     }
     fs::create_dir_all(&output_root).map_err(|error| format!("无法创建输出目录：{error}"))?;
 
+    let inputs = dedupe_raw_inputs(request.inputs);
     let app_for_queue = app.clone();
     let channel_for_queue = on_event.clone();
     let convert_tex = request.convert_tex;
     let copy_project = request.copy_project;
-    run_sequential(inputs, move |input| {
+    run_sequential(inputs, move |raw_input| {
         let app = app_for_queue.clone();
         let channel = channel_for_queue.clone();
-        let output_path = unique_output_directory(&output_root, &input);
+        let output_root = output_root.clone();
         async move {
+            if app.state::<AppState>().is_cancelled() {
+                return Ok(());
+            }
+
+            let validated = match validate_input_path(Path::new(&raw_input)) {
+                Ok(path) => path,
+                Err(message) => {
+                    send_event(
+                        &channel,
+                        "task-failed",
+                        json!({
+                            "inputPath": raw_input,
+                            "code": "INVALID_INPUT",
+                            "message": message
+                        }),
+                    );
+                    return Err(message);
+                }
+            };
+
+            let output_path = unique_output_directory(&output_root, &validated);
             let result = run_bridge_task(
                 &app,
-                &input,
+                &raw_input,
+                &validated,
                 &output_path,
                 convert_tex,
                 copy_project,
@@ -135,38 +172,57 @@ async fn run_batch(
             )
             .await;
             if let Err(message) = &result {
-                send_event(
-                    &channel,
-                    "task-failed",
-                    json!({
-                        "inputPath": path_to_string(input.clone()),
-                        "code": "EXTRACTION_FAILED",
-                        "message": message
-                    }),
-                );
+                if !app.state::<AppState>().is_cancelled() {
+                    send_event(
+                        &channel,
+                        "task-failed",
+                        json!({
+                            "inputPath": raw_input,
+                            "code": "EXTRACTION_FAILED",
+                            "message": message
+                        }),
+                    );
+                }
             }
             result
         }
     })
     .await;
 
-    send_event(&on_event, "batch-completed", json!({}));
+    if state.is_cancelled() {
+        send_event(&on_event, "batch-cancelled", json!({}));
+    } else {
+        send_event(&on_event, "batch-completed", json!({}));
+    }
     Ok(())
+}
+
+#[tauri::command]
+fn cancel_batch(state: State<'_, AppState>) {
+    if state.running.load(Ordering::Acquire) {
+        state.cancel();
+    }
 }
 
 #[tauri::command]
 fn open_output_directory(app: AppHandle, output_path: String) -> Result<(), String> {
     let path = PathBuf::from(output_path);
-    if !path.is_dir() {
+    if !path.is_absolute() {
+        return Err("输出目录必须是绝对路径".into());
+    }
+    let canonical = fs::canonicalize(&path).map_err(|_| "输出目录不存在".to_string())?;
+    if !canonical.is_dir() {
         return Err("输出目录不存在".into());
     }
+    let display_path = strip_windows_verbatim_prefix(canonical);
     app.opener()
-        .open_path(path_to_string(path), None::<&str>)
+        .open_path(path_to_string(display_path), None::<&str>)
         .map_err(|error| format!("无法打开输出目录：{error}"))
 }
 
 async fn run_bridge_task(
     app: &AppHandle,
+    event_input_path: &str,
     input: &Path,
     output: &Path,
     convert_tex: bool,
@@ -182,7 +238,7 @@ async fn run_bridge_task(
         .args([
             "extract".to_string(),
             "--input".to_string(),
-            input_string.clone(),
+            input_string,
             "--output".to_string(),
             output_string,
             "--convert-tex".to_string(),
@@ -196,7 +252,15 @@ async fn run_bridge_task(
 
     {
         let state = app.state::<AppState>();
-        *state.active_child.lock().map_err(|_| "子进程锁已损坏")? = Some(child);
+        let mut guard = state
+            .active_child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.is_cancelled() {
+            let _ = child.kill();
+            return Ok(());
+        }
+        *guard = Some(child);
     }
 
     let mut terminal_event_received = false;
@@ -210,7 +274,7 @@ async fn run_bridge_task(
                     Ok(events) => {
                         for bridge_event in events {
                             terminal_event_received |=
-                                forward_bridge_event(channel, &input_string, bridge_event);
+                                forward_bridge_event(channel, event_input_path, bridge_event);
                         }
                     }
                     Err(message) => {
@@ -220,24 +284,21 @@ async fn run_bridge_task(
                 }
             }
             CommandEvent::Stderr(bytes) => {
-                stderr.push_str(&String::from_utf8_lossy(&bytes));
-                if stderr.len() > 4096 {
-                    stderr.drain(..stderr.len() - 4096);
-                }
+                append_stderr_capped(&mut stderr, &String::from_utf8_lossy(&bytes), 4096);
             }
             CommandEvent::Terminated(_) => {
                 match decode_bridge_events(&mut stdout_buffer, &[], true) {
                     Ok(events) => {
                         for bridge_event in events {
                             terminal_event_received |=
-                                forward_bridge_event(channel, &input_string, bridge_event);
+                                forward_bridge_event(channel, event_input_path, bridge_event);
                         }
                     }
                     Err(message) => protocol_error = Some(message),
                 }
                 break;
             }
-            CommandEvent::Error(message) => stderr.push_str(&message),
+            CommandEvent::Error(message) => append_stderr_capped(&mut stderr, &message, 4096),
             _ => {}
         }
     }
@@ -248,11 +309,13 @@ async fn run_bridge_task(
         app.state::<AppState>()
             .active_child
             .lock()
-            .map_err(|_| "子进程锁已损坏")?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
     }
 
-    if let Some(message) = protocol_error {
+    if app.state::<AppState>().is_cancelled() {
+        Ok(())
+    } else if let Some(message) = protocol_error {
         Err(message)
     } else if terminal_event_received {
         Ok(())
@@ -260,6 +323,17 @@ async fn run_bridge_task(
         Err("Bridge 未返回完成事件".into())
     } else {
         Err(format!("Bridge 异常退出：{}", stderr.trim()))
+    }
+}
+
+fn append_stderr_capped(stderr: &mut String, chunk: &str, max_bytes: usize) {
+    stderr.push_str(chunk);
+    if stderr.len() > max_bytes {
+        let mut cut = stderr.len() - max_bytes;
+        while cut < stderr.len() && !stderr.is_char_boundary(cut) {
+            cut += 1;
+        }
+        stderr.drain(..cut);
     }
 }
 
@@ -347,21 +421,54 @@ where
     results
 }
 
+fn validate_input_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical =
+        fs::canonicalize(path).map_err(|_| format!("输入文件不存在：{}", path.display()))?;
+    if !canonical.is_file() || !is_supported_file(&canonical) {
+        return Err(format!("不支持的输入文件：{}", path.display()));
+    }
+    Ok(strip_windows_verbatim_prefix(canonical))
+}
+
 fn normalize_inputs(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     let mut known = HashSet::new();
     let mut normalized = Vec::new();
     for path in paths {
-        let canonical =
-            fs::canonicalize(&path).map_err(|_| format!("输入文件不存在：{}", path.display()))?;
-        if !canonical.is_file() || !is_supported_file(&canonical) {
-            return Err(format!("不支持的输入文件：{}", path.display()));
-        }
+        let canonical = validate_input_path(&path)?;
         let key = path_to_string(canonical.clone()).to_lowercase();
         if known.insert(key) {
             normalized.push(canonical);
         }
     }
     Ok(normalized)
+}
+
+fn dedupe_raw_inputs(inputs: Vec<String>) -> Vec<String> {
+    let mut known = HashSet::new();
+    let mut unique = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let cleaned = strip_windows_verbatim_str(&input);
+        let key = cleaned.replace('/', "\\").to_lowercase();
+        if known.insert(key) {
+            unique.push(input);
+        }
+    }
+    unique
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path_to_string(path);
+    PathBuf::from(strip_windows_verbatim_str(&text))
+}
+
+fn strip_windows_verbatim_str(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 fn is_supported_file(path: &Path) -> bool {
@@ -406,13 +513,14 @@ pub fn run() {
         .manage(AppState::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                window.state::<AppState>().terminate_child();
+                window.state::<AppState>().cancel();
             }
         })
         .invoke_handler(tauri::generate_handler![
             select_input_files,
             select_output_directory,
             run_batch,
+            cancel_batch,
             open_output_directory
         ])
         .run(tauri::generate_context!())
@@ -501,5 +609,37 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
         assert!(results[1].is_err());
         assert!(results[2].is_ok());
+    }
+
+    #[test]
+    fn 规范化路径移除扩展前缀并支持去重() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("壁纸.pkg");
+        fs::write(&file, b"fixture").unwrap();
+        let normalized = normalize_inputs(vec![file]).unwrap();
+        assert!(!path_to_string(normalized[0].clone()).starts_with(r"\\?\"));
+
+        assert_eq!(strip_windows_verbatim_str(r"\\?\D:\a\b.pkg"), r"D:\a\b.pkg");
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\b.pkg"),
+            r"\\server\share\b.pkg"
+        );
+        let deduped = dedupe_raw_inputs(vec![
+            r"D:\wallpapers\scene.pkg".into(),
+            r"\\?\D:\wallpapers\scene.pkg".into(),
+            "d:/wallpapers/scene.pkg".into(),
+        ]);
+        assert_eq!(deduped.len(), 1);
+    }
+
+    #[test]
+    fn 截断包含中文的stderr不会触发字符边界崩溃() {
+        let mut stderr = String::new();
+        let chunk = "错误：无法解析中文路径下的纹理文件。\n";
+        for _ in 0..200 {
+            append_stderr_capped(&mut stderr, chunk, 4096);
+        }
+        assert!(stderr.len() <= 4096);
+        assert!(stderr.ends_with(chunk));
     }
 }

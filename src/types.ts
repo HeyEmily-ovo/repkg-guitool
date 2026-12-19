@@ -22,4 +22,5 @@ export type BatchEvent =
   | { event: "task-progress"; data: { inputPath: string; percent: number } }
   | { event: "task-completed"; data: { inputPath: string; outputPath: string } }
   | { event: "task-failed"; data: { inputPath: string; message: string; code?: string } }
-  | { event: "batch-completed"; data: Record<string, never> };
+  | { event: "batch-completed"; data: Record<string, never> }
+  | { event: "batch-cancelled"; data: Record<string, never> };
