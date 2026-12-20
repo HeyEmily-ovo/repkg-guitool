@@ -25,6 +25,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 & $dotnet publish (Join-Path $projectRoot 'bridge\RePKG.Bridge\RePKG.Bridge.csproj') `
   --configuration Release --runtime win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false `
+  -p:DebugType=none -p:DebugSymbols=false -p:Deterministic=true `
   --output $publishDirectory
 if ($LASTEXITCODE -ne 0) { throw 'Bridge 发布失败' }
 
